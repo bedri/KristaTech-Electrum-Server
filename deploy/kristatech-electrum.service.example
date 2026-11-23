@@ -1,0 +1,17 @@
+[Unit]
+Description=KristaTech Electrum & SPV Server
+After=network.target kristatechd.service
+Wants=kristatechd.service
+
+[Service]
+Type=simple
+User=krista
+WorkingDirectory=/opt/kristatech/KristaTech-Electrum-Server
+EnvironmentFile=/opt/kristatech/KristaTech-Electrum-Server/.env
+ExecStart=/usr/bin/node /opt/kristatech/KristaTech-Electrum-Server/dist/cli.js
+Restart=always
+RestartSec=5
+LimitNOFILE=65535
+
+[Install]
+WantedBy=multi-user.target
