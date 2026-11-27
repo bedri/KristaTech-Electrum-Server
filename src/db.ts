@@ -142,6 +142,8 @@ export class ElectrumDb {
   private readonly stmtGetTip: StatementSync;
   private readonly stmtGetBlockByHeight: StatementSync;
   private readonly stmtGetBlockRange: StatementSync;
+  private readonly stmtGetBlockHashesRange: StatementSync;
+  private readonly stmtGetBlockHeaderHexesRange: StatementSync;
   private readonly stmtGetTxLocation: StatementSync;
   private readonly stmtGetOutput: StatementSync;
   private readonly stmtListUnspent: StatementSync;
@@ -164,10 +166,10 @@ export class ElectrumDb {
 
   constructor(dbPath: string) {
     if (dbPath !== ':memory:') {
-      fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+      fs.mkdirSync(path.dirname(dbPath), { recursive: true, mode: 0o750 });
     }
 
-    this.db = new DatabaseSync(dbPath);
+    this.db = new DatabaseSync(dbPath, { readBigInts: true });
     this.db.exec(`
       PRAGMA journal_mode = WAL;
       PRAGMA synchronous = NORMAL;
@@ -249,6 +251,12 @@ export class ElectrumDb {
     this.stmtGetBlockRange = this.db.prepare(
       'SELECT * FROM blocks WHERE height >= ? AND height < ? ORDER BY height ASC'
     );
+    this.stmtGetBlockHashesRange = this.db.prepare(
+      'SELECT hash FROM blocks WHERE height >= ? AND height < ? ORDER BY height ASC'
+    );
+    this.stmtGetBlockHeaderHexesRange = this.db.prepare(
+      'SELECT height, hash, header_hex FROM blocks WHERE height >= ? AND height < ? ORDER BY height ASC'
+    );
     this.stmtGetTxLocation = this.db.prepare('SELECT * FROM txs WHERE txid = ?');
     this.stmtGetOutput = this.db.prepare('SELECT * FROM outputs WHERE txid = ? AND vout = ?');
     this.stmtListUnspent = this.db.prepare(
@@ -322,6 +330,52 @@ export class ElectrumDb {
     this.stmtSetMeta.run(key, value);
   }
 
+  /**
+   * Binds this database to a single network and genesis block hash so mismatched
+   * configurations cannot silently corrupt or roll back an existing chain index.
+   */
+  assertNetworkAndGenesis(networkId: string, genesisHash?: string): void {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const existingNet = this.getMeta('network_id');
+      if (existingNet !== null && existingNet !== networkId) {
+        throw new Error(
+          `Database network mismatch: DB is initialized for '${existingNet}', refusing '${networkId}'`
+        );
+      }
+
+      const existingGenesisMeta = this.getMeta('genesis_hash');
+      if (genesisHash !== undefined) {
+        if (existingGenesisMeta !== null && existingGenesisMeta !== genesisHash) {
+          throw new Error(
+            `Database genesis hash mismatch: DB has '${existingGenesisMeta}', daemon has '${genesisHash}'`
+          );
+        }
+        const block0 = this.getBlockByHeight(0);
+        if (block0 !== null && block0.hash !== genesisHash) {
+          throw new Error(
+            `Database block 0 hash mismatch: DB has '${block0.hash}', daemon has '${genesisHash}'`
+          );
+        }
+      }
+
+      if (existingNet === null) {
+        this.stmtSetMeta.run('network_id', networkId);
+      }
+      if (genesisHash !== undefined && existingGenesisMeta === null) {
+        this.stmtSetMeta.run('genesis_hash', genesisHash);
+      }
+      this.db.exec('COMMIT');
+    } catch (err) {
+      try {
+        this.db.exec('ROLLBACK');
+      } catch {
+        // ignore
+      }
+      throw err;
+    }
+  }
+
   getReorgCount(): number {
     const raw = this.getMeta('reorg_count');
     return raw ? Number.parseInt(raw, 10) || 0 : 0;
@@ -343,6 +397,29 @@ export class ElectrumDb {
       Record<string, unknown>
     >;
     return rows.map(mapBlockRow);
+  }
+
+  getBlockHashesRange(startHeight: number, count: number): string[] {
+    if (count <= 0) return [];
+    const rows = this.stmtGetBlockHashesRange.all(startHeight, startHeight + count) as Array<{
+      hash: unknown;
+    }>;
+    return rows.map((row) => String(row.hash));
+  }
+
+  getBlockHeaderHexesRange(
+    startHeight: number,
+    count: number
+  ): Array<{ height: number; hash: string; header_hex: string }> {
+    if (count <= 0) return [];
+    const rows = this.stmtGetBlockHeaderHexesRange.all(startHeight, startHeight + count) as Array<
+      Record<string, unknown>
+    >;
+    return rows.map((row) => ({
+      height: asInt(row.height),
+      hash: String(row.hash),
+      header_hex: String(row.header_hex)
+    }));
   }
 
   getTxLocation(txid: string): TxRow | null {
@@ -465,6 +542,13 @@ export class ElectrumDb {
 
     this.db.exec('BEGIN IMMEDIATE');
     try {
+      const tip = this.getTip();
+      if (!tip || tip.height !== height) {
+        throw new Error(
+          `Refusing non-tip rollback at height ${height} (current tip: ${tip ? tip.height : 'none'})`
+        );
+      }
+
       for (const row of this.stmtDirtyHistoryAtHeight.all(height) as Array<{ scripthash: string }>) {
         dirty.add(row.scripthash);
       }

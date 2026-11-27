@@ -42,14 +42,25 @@ interface CachedMempoolTx {
 }
 
 export class MempoolTracker {
+  private readonly maxMempoolTxs: number;
+  private readonly batchChunkSize: number;
   private readonly txs = new Map<string, CachedMempoolTx>();
   private spentOutpoints = new Set<string>();
   private outputsByKey = new Map<string, MempoolOutputRecord>();
   private outputsBySh = new Map<string, MempoolOutputRecord[]>();
   private historyBySh = new Map<string, MempoolHistoryEntry[]>();
 
+  constructor(options: { maxMempoolTxs?: number; batchChunkSize?: number } = {}) {
+    this.maxMempoolTxs = Math.max(1, Math.floor(options.maxMempoolTxs ?? 10_000));
+    this.batchChunkSize = Math.max(1, Math.floor(options.batchChunkSize ?? 50));
+  }
+
   size(): number {
     return this.txs.size;
+  }
+
+  has(txid: string): boolean {
+    return this.txs.has(txid);
   }
 
   isOutpointSpentInMempool(txid: string, vout: number): boolean {
@@ -92,9 +103,15 @@ export class MempoolTracker {
 
   async sync(rpc: KristaRpcClient, db: ElectrumDb): Promise<Set<string>> {
     const rawPool = await rpc.call<Record<string, RpcMempoolEntryInfo>>('getrawmempool', [true]);
-    const currentTxids = new Set(Object.keys(rawPool));
+    const poolObj = rawPool && typeof rawPool === 'object' ? rawPool : {};
+    const currentTxids = new Set(Object.keys(poolObj));
     const dirty = new Set<string>();
     let changed = false;
+
+    const prevHeightByTx = new Map<string, number>();
+    for (const [txid, existing] of this.txs.entries()) {
+      prevHeightByTx.set(txid, existing.hasUnconfirmedInput ? -1 : 0);
+    }
 
     // 1) Evict txs that left the mempool (confirmed or dropped)
     for (const [txid, existing] of this.txs.entries()) {
@@ -105,53 +122,63 @@ export class MempoolTracker {
       }
     }
 
-    // 2) Fetch newly seen mempool txs via batch RPC
-    const missingTxids = [...currentTxids].filter((txid) => !this.txs.has(txid));
+    // 2) Fetch newly seen mempool txs in bounded chunks via batchSettled
+    const remainingCapacity = Math.max(0, this.maxMempoolTxs - this.txs.size);
+    const missingTxids = [...currentTxids]
+      .filter((txid) => !this.txs.has(txid))
+      .slice(0, remainingCapacity);
+    const addedTxids = new Set<string>();
+
     if (missingTxids.length > 0) {
-      changed = true;
-      const rawTxs = await rpc.batch<RpcRawTransaction>(
-        missingTxids.map((txid) => ({ method: 'getrawtransaction', params: [txid, true] }))
-      );
+      for (let start = 0; start < missingTxids.length; start += this.batchChunkSize) {
+        const chunk = missingTxids.slice(start, start + this.batchChunkSize);
+        const settled = await rpc.batchSettled<RpcRawTransaction>(
+          chunk.map((txid) => ({ method: 'getrawtransaction', params: [txid, true] }))
+        );
 
-      for (let i = 0; i < missingTxids.length; i++) {
-        const txid = missingTxids[i]!;
-        const rawTx = rawTxs[i];
-        if (!rawTx) continue;
-        const poolMeta = rawPool[txid];
+        for (let i = 0; i < chunk.length; i++) {
+          const txid = chunk[i]!;
+          const res = settled[i];
+          if (!res || !res.ok || !res.result) continue;
+          const rawTx = res.result;
+          const poolMeta = poolObj[txid];
 
-        const outputs: MempoolOutputRecord[] = (rawTx.vout ?? []).map((vout) => {
-          const a = analyzeTxOutput(vout);
-          return {
+          const outputs: MempoolOutputRecord[] = (rawTx.vout ?? []).map((vout) => {
+            const a = analyzeTxOutput(vout);
+            return {
+              txid,
+              vout: a.vout,
+              value: a.value,
+              scripthash: a.scripthash,
+              ownerScripthash: a.ownerScripthash,
+              scriptHex: a.scriptHex,
+              scriptType: a.scriptType,
+              lockHeight: a.lockHeight
+            };
+          });
+
+          const inputs = (rawTx.vin ?? [])
+            .filter((v) => Boolean(v.txid && typeof v.vout === 'number'))
+            .map((v) => ({ prevTxid: v.txid!, prevVout: v.vout! }));
+
+          const feeFromMeta = poolMeta?.fee !== undefined ? rpcCoinToSatoshis(poolMeta.fee) : null;
+          const sizeBytes =
+            poolMeta?.size ??
+            rawTx.size ??
+            (rawTx.hex ? Math.floor(rawTx.hex.length / 2) : 250);
+
+          this.txs.set(txid, {
             txid,
-            vout: a.vout,
-            value: a.value,
-            scripthash: a.scripthash,
-            ownerScripthash: a.ownerScripthash,
-            scriptHex: a.scriptHex,
-            scriptType: a.scriptType,
-            lockHeight: a.lockHeight
-          };
-        });
-
-        const inputs = (rawTx.vin ?? [])
-          .filter((v) => Boolean(v.txid && typeof v.vout === 'number'))
-          .map((v) => ({ prevTxid: v.txid!, prevVout: v.vout! }));
-
-        const feeFromMeta = poolMeta?.fee !== undefined ? rpcCoinToSatoshis(poolMeta.fee) : null;
-        const sizeBytes =
-          poolMeta?.size ??
-          rawTx.size ??
-          (rawTx.hex ? Math.floor(rawTx.hex.length / 2) : 250);
-
-        this.txs.set(txid, {
-          txid,
-          size: sizeBytes,
-          feeSatoshis: feeFromMeta ?? 0n,
-          hasUnconfirmedInput: false,
-          inputs,
-          outputs,
-          touchedScripthashes: new Set()
-        });
+            size: sizeBytes,
+            feeSatoshis: feeFromMeta ?? 0n,
+            hasUnconfirmedInput: false,
+            inputs,
+            outputs,
+            touchedScripthashes: new Set()
+          });
+          addedTxids.add(txid);
+          changed = true;
+        }
       }
     }
 
@@ -181,6 +208,7 @@ export class MempoolTracker {
       let allInputsResolved = true;
 
       for (const out of tx.outputs) {
+        if (out.scriptType === 'nulldata') continue;
         touched.add(out.scripthash);
         const list = newOutputsBySh.get(out.scripthash) ?? [];
         list.push(out);
@@ -224,13 +252,21 @@ export class MempoolTracker {
       tx.hasUnconfirmedInput = unconfirmedParent;
       tx.touchedScripthashes = touched;
       const height = unconfirmedParent ? -1 : 0;
+      const txChanged = addedTxids.has(tx.txid) || prevHeightByTx.get(tx.txid) !== height;
 
       for (const sh of touched) {
-        if (missingTxids.includes(tx.txid)) dirty.add(sh);
+        if (txChanged) dirty.add(sh);
         const hist = newHistoryBySh.get(sh) ?? [];
         hist.push({ tx_hash: tx.txid, height, fee: Number(tx.feeSatoshis) });
         newHistoryBySh.set(sh, hist);
       }
+    }
+
+    for (const hist of newHistoryBySh.values()) {
+      hist.sort((a, b) => {
+        if (a.height !== b.height) return b.height - a.height;
+        return a.tx_hash < b.tx_hash ? -1 : a.tx_hash > b.tx_hash ? 1 : 0;
+      });
     }
 
     this.spentOutpoints = newSpent;

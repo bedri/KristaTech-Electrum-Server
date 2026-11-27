@@ -1,17 +1,38 @@
 [Unit]
 Description=KristaTech Electrum & SPV Server
-After=network.target kristatechd.service
-Wants=kristatechd.service
+After=network-online.target kristatechd.service
+Wants=network-online.target kristatechd.service
 
 [Service]
 Type=simple
 User=krista
+Group=krista
 WorkingDirectory=/opt/kristatech/KristaTech-Electrum-Server
+# Ensure .env permissions are restricted (chown root:krista .env && chmod 640 .env, or chmod 600 for krista)
 EnvironmentFile=/opt/kristatech/KristaTech-Electrum-Server/.env
 ExecStart=/usr/bin/node /opt/kristatech/KristaTech-Electrum-Server/dist/cli.js
 Restart=always
 RestartSec=5
 LimitNOFILE=65535
+
+# Hardening & Least Privilege
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/opt/kristatech/KristaTech-Electrum-Server/data
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+CapabilityBoundingSet=
+AmbientCapabilities=
+LockPersonality=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+UMask=0027
+MemoryMax=2G
 
 [Install]
 WantedBy=multi-user.target

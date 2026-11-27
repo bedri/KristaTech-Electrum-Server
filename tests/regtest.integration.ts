@@ -15,7 +15,8 @@ import {
 } from '@kristatech/sdk';
 import { ElectrumServer, loadConfigFromEnv } from '../dist/index.js';
 
-const KRISTATECHD_BIN = '/home/bedri/Coin-Projects/KristaTech-KRISTA/src/kristatechd';
+const KRISTATECHD_BIN =
+  process.env.KRISTATECHD_BIN ?? '/home/bedri/Coin-Projects/KristaTech-KRISTA/src/kristatechd';
 const RPC_USER = 'electrumtest';
 const RPC_PASS = 'electrumpass';
 const TEST_MNEMONIC =

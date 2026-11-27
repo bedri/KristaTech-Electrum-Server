@@ -40,12 +40,13 @@ export function buildMerkleBranch(txidsHex: ReadonlyArray<string>, pos: number):
 export interface HistoryStatusInput {
   readonly tx_hash: string;
   readonly height: number;
+  readonly tx_pos?: number;
 }
 
 /**
  * Computes the canonical Electrum 1.4 scripthash status hash:
  * SHA-256 hex of `"<tx_hash>:<height>:..."`, or `null` when history is empty.
- * Confirmed transactions (`height > 0`) are ordered ascending by `height`,
+ * Confirmed transactions (`height > 0`) are ordered ascending by `height` (and `tx_pos` when available),
  * followed by mempool entries (`height <= 0`).
  */
 export function computeElectrumStatusHash(history: ReadonlyArray<HistoryStatusInput>): string | null {
@@ -57,8 +58,13 @@ export function computeElectrumStatusHash(history: ReadonlyArray<HistoryStatusIn
     if (aConfirmed !== bConfirmed) {
       return aConfirmed ? -1 : 1;
     }
-    if (aConfirmed && bConfirmed && a.height !== b.height) {
-      return a.height - b.height;
+    if (aConfirmed && bConfirmed) {
+      if (a.height !== b.height) {
+        return a.height - b.height;
+      }
+      if (a.tx_pos !== undefined && b.tx_pos !== undefined && a.tx_pos !== b.tx_pos) {
+        return a.tx_pos - b.tx_pos;
+      }
     }
     if (!aConfirmed && !bConfirmed && a.height !== b.height) {
       // 0 (no unconfirmed parents) before -1 (spends unconfirmed input)
