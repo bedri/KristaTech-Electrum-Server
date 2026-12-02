@@ -1,10 +1,12 @@
 import { bytesToHex, hexToBytes, reverseBytes, sha256d } from '@kristatech/sdk';
+import { isValidKristaAddress } from './addressValidate.js';
 import type { ElectrumConfig } from './config.js';
 import type { ElectrumDb } from './db.js';
 import type { ChainIndexer, TipNotificationPayload } from './indexer.js';
 import type { MempoolTracker } from './mempool.js';
 import { buildMerkleBranch, computeElectrumStatusHash } from './merkle.js';
 import { KristaRpcError, type KristaRpcClient } from './rpc.js';
+import { rpcCoinToSatoshis } from './txAnalyze.js';
 
 export class JsonRpcProtocolError extends Error {
   readonly code: number;
@@ -37,14 +39,26 @@ const MAX_CHECKPOINT_CACHE_ENTRIES = 4;
 const MAX_BLOCK_TXIDS_CACHE_ENTRIES = 128;
 const ESTIMATE_FEE_TTL_MS = 15_000;
 const RELAY_FEE_TTL_MS = 60_000;
+const REWARD_LEDGER_TTL_MS = 10_000;
+const ACCRUED_REWARD_TTL_MS = 10_000;
+const MAX_ACCRUED_REWARD_CACHE_ENTRIES = 1024;
+const MINING_INFO_TTL_MS = 15_000;
 const SERVER_VERSION = 'kristatech-electrum-server 0.1.0';
 const PROTOCOL_VERSION = '1.4';
+const CORE_PROTOCOL_VERSION = 71008;
+const CORE_TARGET_VERSION = '2.3.0.0';
 
 function bigintToJsonAmount(v: bigint): number | string {
   if (v >= -MAX_SAFE_BIGINT && v <= MAX_SAFE_BIGINT) {
     return Number(v);
   }
   return v.toString();
+}
+
+function toSatoshisJsonField(val: unknown): number | string {
+  return typeof val === 'number' && Number.isFinite(val) && val > 0
+    ? bigintToJsonAmount(rpcCoinToSatoshis(val))
+    : 0;
 }
 
 function requireHex64(val: unknown, name: string): string {
@@ -127,6 +141,9 @@ export class ElectrumProtocolHandler {
   private readonly blockTxidsCache = new Map<string, string[]>();
   private readonly estimateFeeCache = new Map<number, { value: number; expiresAt: number }>();
   private relayFeeCache: { value: number; expiresAt: number } | null = null;
+  private rewardLedgerInfoCache: { value: unknown; expiresAt: number } | null = null;
+  private readonly accruedRewardCache = new Map<string, { value: unknown; expiresAt: number }>();
+  private miningInfoCache: { value: unknown; expiresAt: number } | null = null;
 
   constructor(options: {
     config: ElectrumConfig;
@@ -169,6 +186,9 @@ export class ElectrumProtocolHandler {
   notifyTip(tip: TipNotificationPayload): void {
     this.checkpointLevelsCache.clear();
     this.blockTxidsCache.clear();
+    this.rewardLedgerInfoCache = null;
+    this.accruedRewardCache.clear();
+    this.miningInfoCache = null;
 
     const tipKey = `${tip.height}:${tip.hash}`;
     const param = {
@@ -298,6 +318,9 @@ export class ElectrumProtocolHandler {
       case 'blockchain.scripthash.get_history':
       case 'blockchain.scripthash.get_mempool':
       case 'blockchain.scripthash.listunspent':
+      case 'krista.reward_ledger.info':
+      case 'krista.address.get_accrued_reward':
+      case 'krista.mining.info':
         return 5;
       default:
         return 1;
@@ -502,7 +525,11 @@ export class ElectrumProtocolHandler {
           protocol_min: PROTOCOL_VERSION,
           pruning: null,
           server_version: SERVER_VERSION,
-          hash_function: 'sha256'
+          hash_function: 'sha256',
+          krista_protocol: CORE_PROTOCOL_VERSION,
+          krista_core_target: CORE_TARGET_VERSION,
+          segwit: true,
+          reward_ledger: true
         };
       }
 
@@ -815,6 +842,70 @@ export class ElectrumProtocolHandler {
 
       case 'krista.server.status':
         return this.getPublicHealthStatus();
+
+      case 'krista.reward_ledger.info': {
+        const now = Date.now();
+        if (this.rewardLedgerInfoCache && this.rewardLedgerInfoCache.expiresAt > now) {
+          return this.rewardLedgerInfoCache.value;
+        }
+        const raw = await this.rpc.call<Record<string, unknown>>('getrewardledgerinfo');
+        const normalized = {
+          ...raw,
+          flushThresholdSatoshis: toSatoshisJsonField(raw.flushThreshold),
+          flushFloorSatoshis: toSatoshisJsonField(raw.flushFloor),
+          minInactivityFlushSatoshis: toSatoshisJsonField(raw.minInactivityFlush),
+          totalAccruedSatoshis: toSatoshisJsonField(raw.totalAccrued)
+        };
+        this.rewardLedgerInfoCache = { value: normalized, expiresAt: now + REWARD_LEDGER_TTL_MS };
+        return normalized;
+      }
+
+      case 'krista.address.get_accrued_reward': {
+        const rawAddr = params[0];
+        if (typeof rawAddr !== 'string') {
+          throw new JsonRpcProtocolError(-32602, 'Invalid KRISTA address');
+        }
+        const addr = rawAddr.trim();
+        if (addr.length === 0 || addr.length > 128 || !isValidKristaAddress(addr, this.config.network)) {
+          throw new JsonRpcProtocolError(-32602, 'Invalid KRISTA address');
+        }
+
+        const hrpPrefix = `${this.config.network.bech32Hrp.toLowerCase()}1`;
+        const normalizedAddr = addr.toLowerCase().startsWith(hrpPrefix) ? addr.toLowerCase() : addr;
+        const now = Date.now();
+        const cached = this.accruedRewardCache.get(normalizedAddr);
+        if (cached && cached.expiresAt > now) {
+          this.accruedRewardCache.delete(normalizedAddr);
+          this.accruedRewardCache.set(normalizedAddr, cached);
+          return cached.value;
+        }
+
+        const raw = await this.rpc.call<Record<string, unknown>>('getaccruedreward', [normalizedAddr]);
+        const normalized = {
+          ...raw,
+          balanceSatoshis: toSatoshisJsonField(raw.balance),
+          flushThresholdSatoshis: toSatoshisJsonField(raw.flushThreshold)
+        };
+        if (this.accruedRewardCache.size >= MAX_ACCRUED_REWARD_CACHE_ENTRIES) {
+          const oldest = this.accruedRewardCache.keys().next().value;
+          if (oldest !== undefined) this.accruedRewardCache.delete(oldest);
+        }
+        this.accruedRewardCache.set(normalizedAddr, {
+          value: normalized,
+          expiresAt: now + ACCRUED_REWARD_TTL_MS
+        });
+        return normalized;
+      }
+
+      case 'krista.mining.info': {
+        const now = Date.now();
+        if (this.miningInfoCache && this.miningInfoCache.expiresAt > now) {
+          return this.miningInfoCache.value;
+        }
+        const raw = await this.rpc.call<Record<string, unknown>>('getadammininginfo');
+        this.miningInfoCache = { value: raw, expiresAt: now + MINING_INFO_TTL_MS };
+        return raw;
+      }
 
       default: {
         const safeMethod = method.replace(/[^\x20-\x7E]/g, '?').slice(0, 64);

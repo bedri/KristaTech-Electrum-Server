@@ -61,7 +61,8 @@ export class ElectrumServer {
       user: config.rpcUser,
       pass: config.rpcPass,
       timeoutMs: config.rpcTimeoutMs,
-      maxConcurrency: config.maxRpcConcurrency
+      maxConcurrency: config.maxRpcConcurrency,
+      maxBatchSize: config.maxRpcBatchSize
     });
     this.mempool = new MempoolTracker({ maxMempoolTxs: config.maxMempoolTxs });
     this.indexer = new ChainIndexer({

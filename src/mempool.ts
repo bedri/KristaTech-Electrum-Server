@@ -1,15 +1,18 @@
-import type { ScriptType } from '@kristatech/sdk';
 import type { ElectrumDb } from './db.js';
 import type { KristaRpcClient } from './rpc.js';
 import {
   analyzeTxOutput,
   outpointKey,
   rpcCoinToSatoshis,
+  type ElectrumScriptType,
   type RpcRawTransaction
 } from './txAnalyze.js';
 
 interface RpcMempoolEntryInfo {
   size?: number;
+  vsize?: number;
+  weight?: number;
+  wtxid?: string;
   fee?: number;
   depends?: string[];
 }
@@ -21,7 +24,7 @@ export interface MempoolOutputRecord {
   scripthash: string;
   ownerScripthash: string | null;
   scriptHex: string;
-  scriptType: ScriptType;
+  scriptType: ElectrumScriptType;
   lockHeight: number | null;
 }
 
@@ -162,14 +165,26 @@ export class MempoolTracker {
             .map((v) => ({ prevTxid: v.txid!, prevVout: v.vout! }));
 
           const feeFromMeta = poolMeta?.fee !== undefined ? rpcCoinToSatoshis(poolMeta.fee) : null;
-          const sizeBytes =
-            poolMeta?.size ??
-            rawTx.size ??
-            (rawTx.hex ? Math.floor(rawTx.hex.length / 2) : 250);
+          const weightVal =
+            typeof poolMeta?.weight === 'number' && Number.isFinite(poolMeta.weight) && poolMeta.weight > 0
+              ? poolMeta.weight
+              : typeof rawTx.weight === 'number' && Number.isFinite(rawTx.weight) && rawTx.weight > 0
+                ? rawTx.weight
+                : null;
+          const vsizeBytes =
+            typeof poolMeta?.vsize === 'number' && Number.isFinite(poolMeta.vsize) && poolMeta.vsize > 0
+              ? poolMeta.vsize
+              : typeof rawTx.vsize === 'number' && Number.isFinite(rawTx.vsize) && rawTx.vsize > 0
+                ? rawTx.vsize
+                : weightVal !== null
+                  ? Math.ceil(weightVal / 4)
+                  : (poolMeta?.size ??
+                    rawTx.size ??
+                    (rawTx.hex ? Math.floor(rawTx.hex.length / 2) : 250));
 
           this.txs.set(txid, {
             txid,
-            size: sizeBytes,
+            size: vsizeBytes,
             feeSatoshis: feeFromMeta ?? 0n,
             hasUnconfirmedInput: false,
             inputs,

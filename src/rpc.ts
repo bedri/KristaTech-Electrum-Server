@@ -26,6 +26,7 @@ export class KristaRpcClient {
   private readonly authHeader: string;
   private readonly timeoutMs: number;
   private readonly maxConcurrency: number;
+  private readonly maxBatchSize: number;
   private inFlight = 0;
   private readonly waiters: Array<() => void> = [];
   private nextId = 1;
@@ -36,12 +37,14 @@ export class KristaRpcClient {
     pass: string;
     timeoutMs?: number;
     maxConcurrency?: number;
+    maxBatchSize?: number;
   }) {
     this.url = options.url;
     this.authHeader =
       'Basic ' + Buffer.from(`${options.user}:${options.pass}`, 'utf8').toString('base64');
     this.timeoutMs = options.timeoutMs ?? 30_000;
     this.maxConcurrency = Math.max(1, Math.floor(options.maxConcurrency ?? 16));
+    this.maxBatchSize = Math.min(1000, Math.max(1, Math.floor(options.maxBatchSize ?? 500)));
   }
 
   private async acquire(): Promise<void> {
@@ -102,6 +105,15 @@ export class KristaRpcClient {
     items: ReadonlyArray<RpcBatchItem>
   ): Promise<RpcBatchSettledResult<T>[]> {
     if (items.length === 0) return [];
+    if (items.length > this.maxBatchSize) {
+      const combined: RpcBatchSettledResult<T>[] = [];
+      for (let start = 0; start < items.length; start += this.maxBatchSize) {
+        const chunk = items.slice(start, start + this.maxBatchSize);
+        const chunkResults = await this.batchSettled<T>(chunk);
+        combined.push(...chunkResults);
+      }
+      return combined;
+    }
     if (items.length === 1) {
       const single = items[0]!;
       try {

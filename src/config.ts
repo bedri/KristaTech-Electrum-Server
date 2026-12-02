@@ -8,6 +8,7 @@ export interface ElectrumConfig {
   readonly rpcPass: string;
   readonly rpcTimeoutMs: number;
   readonly maxRpcConcurrency: number;
+  readonly maxRpcBatchSize: number;
   readonly dbPath: string;
   readonly tcpHost: string;
   readonly tcpPort: number | null;
@@ -202,6 +203,11 @@ export function loadConfigFromEnv(
       pick('max-rpc-concurrency', 'ELECTRUM_MAX_RPC_CONCURRENCY'),
       16
     ),
+    maxRpcBatchSize: parsePositiveInt(
+      pick('max-rpc-batch-size', 'ELECTRUM_MAX_RPC_BATCH_SIZE'),
+      500,
+      1000
+    ),
     dbPath: pick('db', 'ELECTRUM_DB_PATH') ?? `./data/electrum-${networkId}.sqlite`,
     tcpHost,
     tcpPort: parseOptionalPort(pick('tcp-port', 'ELECTRUM_TCP_PORT'), 50001),
@@ -231,7 +237,7 @@ export function loadConfigFromEnv(
     ),
     maxLineBytes: parsePositiveInt(
       pick('max-line-bytes', 'ELECTRUM_MAX_LINE_BYTES'),
-      512 * 1024,
+      1024 * 1024,
       2 * 1024 * 1024
     ),
     maxWriteBufferBytes: parsePositiveInt(
@@ -252,7 +258,7 @@ export function loadConfigFromEnv(
     ),
     maxBroadcastHexChars: parsePositiveInt(
       pick('max-broadcast-hex-chars', 'ELECTRUM_MAX_BROADCAST_HEX_CHARS'),
-      400_000
+      600_000
     ),
     maxHistoryLimit: parsePositiveInt(
       pick('max-history-limit', 'ELECTRUM_MAX_HISTORY_LIMIT'),

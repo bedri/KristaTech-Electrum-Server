@@ -12,13 +12,17 @@ import {
   buildP2pkhScript,
   computeBlockMerkleRoot,
   concatBytes,
+  getNetwork,
   hash160,
   hexToBytes,
+  pubkeyHashToAddress,
   pushData,
+  scriptHashToAddress,
   scriptToScripthash,
   sha256,
   utf8ToBytes,
   verifyMerkleProof,
+  xOnlyPubkeyToTaprootAddress,
   bytesToHex
 } from '@kristatech/sdk';
 import {
@@ -32,6 +36,8 @@ import {
   analyzeTxOutput,
   buildMerkleBranch,
   computeElectrumStatusHash,
+  decodeBech32WitnessAddress,
+  isValidKristaAddress,
   loadConfigFromEnv,
   type ClientSessionState
 } from '../dist/index.js';
@@ -1296,6 +1302,411 @@ describe('Electrum Server Unit Tests', () => {
       );
       assert.equal(db.getConfirmedHistory(ownerSh).length, 1);
       assert.equal(db.getConfirmedBalance(ownerSh), 26_000_000_000n);
+    } finally {
+      db.close();
+    }
+  });
+
+  it('Core v2.3.0.0: classifies Native SegWit v0, Taproot v1, witness_unknown, pubkey, multisig, and MESCAL outputs and stores them in DB', () => {
+    const p2wpkh = concatBytes(new Uint8Array([0x00, 0x14]), new Uint8Array(20).fill(0x11));
+    const p2wsh = concatBytes(new Uint8Array([0x00, 0x20]), new Uint8Array(32).fill(0x22));
+    const p2tr = concatBytes(new Uint8Array([0x51, 0x20]), new Uint8Array(32).fill(0x33));
+    const witUnknown = concatBytes(new Uint8Array([0x52, 0x20]), new Uint8Array(32).fill(0x44));
+    const p2pkCompressed = concatBytes(
+      new Uint8Array([0x21, 0x02]),
+      new Uint8Array(32).fill(0x55),
+      new Uint8Array([0xac])
+    );
+    const p2pkUncompressed = concatBytes(
+      new Uint8Array([0x41, 0x04]),
+      new Uint8Array(64).fill(0x66),
+      new Uint8Array([0xac])
+    );
+
+    assert.equal(
+      analyzeTxOutput({ n: 0, value: 1, scriptPubKey: { hex: bytesToHex(p2wpkh) } }).scriptType,
+      'witness_v0_keyhash'
+    );
+    assert.equal(
+      analyzeTxOutput({ n: 1, value: 2, scriptPubKey: { hex: bytesToHex(p2wsh) } }).scriptType,
+      'witness_v0_scripthash'
+    );
+    assert.equal(
+      analyzeTxOutput({ n: 2, value: 3, scriptPubKey: { hex: bytesToHex(p2tr) } }).scriptType,
+      'witness_v1_taproot'
+    );
+    assert.equal(
+      analyzeTxOutput({ n: 3, value: 4, scriptPubKey: { hex: bytesToHex(witUnknown) } }).scriptType,
+      'witness_unknown'
+    );
+    assert.equal(
+      analyzeTxOutput({ n: 4, value: 5, scriptPubKey: { hex: bytesToHex(p2pkCompressed) } }).scriptType,
+      'pubkey'
+    );
+    assert.equal(
+      analyzeTxOutput({ n: 5, value: 6, scriptPubKey: { hex: bytesToHex(p2pkUncompressed) } }).scriptType,
+      'pubkey'
+    );
+    assert.equal(
+      analyzeTxOutput({
+        n: 6,
+        value: 7,
+        scriptPubKey: { hex: '5121' + '02'.repeat(33) + '51ae', type: 'multisig' }
+      }).scriptType,
+      'multisig'
+    );
+    assert.equal(
+      analyzeTxOutput({
+        n: 7,
+        value: 8,
+        scriptPubKey: { hex: '76a914' + '00'.repeat(20) + '63', type: 'mescalcontract' }
+      }).scriptType,
+      'mescalcontract'
+    );
+
+    const db = new ElectrumDb(':memory:');
+    try {
+      const shWpkh = scriptToScripthash(p2wpkh);
+      const txid = fakeTxid(9701);
+      db.commitBlock(makeDummyBlock(0, fakeTxid(9700), '00'.repeat(32), [fakeTxid(9799)]));
+      db.commitBlock({
+        height: 1,
+        hash: fakeTxid(9702),
+        prevHash: fakeTxid(9700),
+        merkleroot: txid,
+        time: 1700000030,
+        version: 1,
+        isPos: false,
+        headerHex: '01'.repeat(80),
+        txids: [txid],
+        txs: [
+          {
+            txid,
+            txPos: 0,
+            isCoinbase: false,
+            isCoinstake: false,
+            fee: 0n,
+            inputs: [],
+            outputs: [
+              {
+                vout: 0,
+                value: 123_456_789n,
+                scripthash: shWpkh,
+                ownerScripthash: null,
+                scriptHex: bytesToHex(p2wpkh),
+                scriptType: 'witness_v0_keyhash',
+                lockHeight: null
+              }
+            ],
+            historyScripthashes: [shWpkh]
+          }
+        ]
+      });
+      const unspent = db.listConfirmedUnspent(shWpkh);
+      assert.equal(unspent.length, 1);
+      assert.equal(unspent[0]!.script_type, 'witness_v0_keyhash');
+      assert.equal(unspent[0]!.value, 123_456_789n);
+    } finally {
+      db.close();
+    }
+  });
+
+  it('Core v2.3.0.0: validates Bech32 (P2WPKH/P2WSH), Bech32m (Taproot/witness_unknown), and Base58Check addresses strictly per network', () => {
+    const CHARSET = 'qpzry9x8gf2tvdw0s3jn54khce6mua7l';
+    const GEN = [0x3b6a57b2, 0x26508e6d, 0x1ea119fa, 0x3d4233dd, 0x2a1462b3] as const;
+    const polymod = (vals: number[]): number => {
+      let chk = 1;
+      for (const v of vals) {
+        const top = chk >> 25;
+        chk = ((chk & 0x1ffffff) << 5) ^ v;
+        for (let i = 0; i < 5; i++) if ((top >> i) & 1) chk ^= GEN[i]!;
+      }
+      return chk >>> 0;
+    };
+    const hrpExpand = (hrp: string): number[] => {
+      const out: number[] = [];
+      for (let i = 0; i < hrp.length; i++) out.push(hrp.charCodeAt(i) >> 5);
+      out.push(0);
+      for (let i = 0; i < hrp.length; i++) out.push(hrp.charCodeAt(i) & 31);
+      return out;
+    };
+    const toWords = (bytes: Uint8Array): number[] => {
+      let acc = 0;
+      let bits = 0;
+      const out: number[] = [];
+      for (const b of bytes) {
+        acc = (acc << 8) | b;
+        bits += 8;
+        while (bits >= 5) {
+          bits -= 5;
+          out.push((acc >> bits) & 31);
+        }
+      }
+      if (bits > 0) out.push((acc << (5 - bits)) & 31);
+      return out;
+    };
+    const encodeWitness = (hrp: string, version: number, prog: Uint8Array, isBech32m: boolean): string => {
+      const data = [version, ...toWords(prog)];
+      const enc = isBech32m ? 0x2bc830a3 : 1;
+      const mod = polymod([...hrpExpand(hrp), ...data, 0, 0, 0, 0, 0, 0]) ^ enc;
+      const checksum = Array.from({ length: 6 }, (_, i) => (mod >> (5 * (5 - i))) & 31);
+      return `${hrp}1${[...data, ...checksum].map((w) => CHARSET[w]!).join('')}`;
+    };
+
+    const mainnet = getNetwork('mainnet');
+    const testnet = getNetwork('testnet');
+    const regtest = getNetwork('regtest');
+
+    const prog20 = hash160(utf8ToBytes('segwit-v0-key'));
+    const prog32 = sha256(utf8ToBytes('segwit-v0-script'));
+
+    const mainWpkh = encodeWitness('kt', 0, prog20, false);
+    const mainWsh = encodeWitness('kt', 0, prog32, false);
+    const mainTap = xOnlyPubkeyToTaprootAddress(prog32, 'mainnet');
+    const mainP2pkh = pubkeyHashToAddress(prog20, 'mainnet');
+    const mainP2sh = scriptHashToAddress(prog20, 'mainnet');
+    const mainWitV2 = encodeWitness('kt', 2, prog32, true);
+    const regWpkh = encodeWitness('ktrt', 0, prog20, false);
+    const testWpkh = encodeWitness('tk', 0, prog20, false);
+
+    assert.equal(decodeBech32WitnessAddress(mainWpkh, 'kt')?.type, 'witness_v0_keyhash');
+    assert.equal(decodeBech32WitnessAddress(mainWsh, 'kt')?.type, 'witness_v0_scripthash');
+    assert.equal(decodeBech32WitnessAddress(mainTap, 'kt')?.type, 'witness_v1_taproot');
+    assert.equal(decodeBech32WitnessAddress(mainWitV2, 'kt')?.type, 'witness_unknown');
+
+    assert.equal(isValidKristaAddress(mainWpkh, mainnet), true);
+    assert.equal(isValidKristaAddress(mainWsh, mainnet), true);
+    assert.equal(isValidKristaAddress(mainTap, mainnet), true);
+    assert.equal(isValidKristaAddress(mainP2pkh, mainnet), true);
+    assert.equal(isValidKristaAddress(mainP2sh, mainnet), true);
+    assert.equal(isValidKristaAddress(mainWpkh.toUpperCase(), mainnet), true);
+    assert.equal(isValidKristaAddress(regWpkh, regtest), true);
+    assert.equal(isValidKristaAddress(testWpkh, testnet), true);
+
+    // Wrong network rejected
+    assert.equal(isValidKristaAddress(mainWpkh, regtest), false);
+    assert.equal(isValidKristaAddress(regWpkh, mainnet), false);
+    assert.equal(isValidKristaAddress(mainP2pkh, testnet), false);
+
+    // Mixed case, bad checksum, and wrong Bech32/Bech32m encoding version rejected
+    const mixedCase = mainWpkh.slice(0, 4).toUpperCase() + mainWpkh.slice(4);
+    assert.equal(isValidKristaAddress(mixedCase, mainnet), false);
+    const badChecksum = mainWpkh.slice(0, -1) + (mainWpkh.endsWith('q') ? 'p' : 'q');
+    assert.equal(isValidKristaAddress(badChecksum, mainnet), false);
+    const wrongBech32mForV0 = encodeWitness('kt', 0, prog20, true);
+    assert.equal(isValidKristaAddress(wrongBech32mForV0, mainnet), false);
+    const wrongBech32ForV1 = encodeWitness('kt', 1, prog32, false);
+    assert.equal(isValidKristaAddress(wrongBech32ForV1, mainnet), false);
+    const badLenV0 = encodeWitness('kt', 0, new Uint8Array(16).fill(1), false);
+    assert.equal(isValidKristaAddress(badLenV0, mainnet), false);
+  });
+
+  it('Core v2.3.0.0: chunks batchSettled requests to <= maxBatchSize, uses vsize/weight in MempoolTracker, and serves v2.3 RPC extensions', async () => {
+    // 1) RPC batch chunking <= maxBatchSize (Core S3 MAX_RPC_BATCH_SIZE=1000)
+    const origFetch = globalThis.fetch;
+    const seenBatchSizes: number[] = [];
+    globalThis.fetch = (async (_url: unknown, init?: RequestInit) => {
+      const parsed = JSON.parse(String(init?.body ?? 'null'));
+      if (Array.isArray(parsed)) {
+        seenBatchSizes.push(parsed.length);
+        return new Response(
+          JSON.stringify(parsed.map((item) => ({ id: item.id, result: item.params?.[0], error: null }))),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      seenBatchSizes.push(1);
+      return new Response(
+        JSON.stringify({ id: parsed.id, result: parsed.params?.[0], error: null }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }) as typeof fetch;
+
+    try {
+      const chunkRpc = new KristaRpcClient({
+        url: 'http://127.0.0.1:27929/',
+        user: 'u',
+        pass: 'p',
+        maxBatchSize: 2
+      });
+      const res = await chunkRpc.batch<number>([
+        { method: 'getblockhash', params: [10] },
+        { method: 'getblockhash', params: [11] },
+        { method: 'getblockhash', params: [12] },
+        { method: 'getblockhash', params: [13] },
+        { method: 'getblockhash', params: [14] }
+      ]);
+      assert.deepEqual(res, [10, 11, 12, 13, 14]);
+      assert.deepEqual(seenBatchSizes, [2, 2, 1]);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+
+    // 2) MempoolTracker uses vsize / weight over raw size in getFeeHistogram()
+    const db = new ElectrumDb(':memory:');
+    try {
+      const txVsize = fakeTxid(9801);
+      const txWeight = fakeTxid(9802);
+      const mp = new MempoolTracker();
+      const mpRpc = new KristaRpcClient({ url: 'http://127.0.0.1:1/', user: 'u', pass: 'p' });
+      mpRpc.call = async () => ({
+        [txVsize]: { size: 400, vsize: 120, fee: 0.000012 }, // 1200 sat / 120 vb = 10 sat/vb
+        [txWeight]: { size: 400, weight: 800, fee: 0.00001 } // ceil(800/4)=200 vb, 1000/200 = 5 sat/vb
+      });
+      mpRpc.batchSettled = async (items) =>
+        items.map((it) => ({
+          ok: true as const,
+          result: { txid: it.params?.[0], vin: [], vout: [] }
+        })) as any;
+
+      await mp.sync(mpRpc, db);
+      assert.deepEqual(mp.getFeeHistogram(), [
+        [10, 120],
+        [5, 200]
+      ]);
+
+      // 3) Config validation for ELECTRUM_MAX_RPC_BATCH_SIZE and SegWit defaults
+      const defaultCfg = loadConfigFromEnv({ KRISTA_NETWORK: 'regtest', ELECTRUM_DB_PATH: ':memory:' });
+      assert.equal(defaultCfg.maxRpcBatchSize, 500);
+      assert.equal(defaultCfg.maxLineBytes, 1024 * 1024);
+      assert.equal(defaultCfg.maxBroadcastHexChars, 600_000);
+      assert.throws(
+        () => loadConfigFromEnv({ ELECTRUM_MAX_RPC_BATCH_SIZE: '1001' }),
+        /exceeds maximum/i
+      );
+
+      // 4) KRISTA v2.3.0.0 protocol extensions & caching
+      const protoRpc = new KristaRpcClient({ url: 'http://127.0.0.1:1/', user: 'u', pass: 'p' });
+      const rpcCalls: string[] = [];
+      protoRpc.call = async (method: string, params: unknown[] = []) => {
+        rpcCalls.push(`${method}:${JSON.stringify(params)}`);
+        if (method === 'getrewardledgerinfo') {
+          return {
+            active: true,
+            activationHeight: 1,
+            tipHeight: 205,
+            tipBlockHash: fakeTxid(9900),
+            flushThreshold: 4.2,
+            flushFloor: 0.01,
+            inactivityFlushBlocks: 2880,
+            minInactivityFlush: 0.0001,
+            dustPruneBlocks: 259200,
+            maxFlushesPerBlock: 16,
+            accountCount: 3,
+            totalAccrued: 1.5,
+            pendingThresholdQueue: 0,
+            pendingInactivityQueue: 0
+          };
+        }
+        if (method === 'getaccruedreward') {
+          return {
+            address: params[0],
+            hasEntry: true,
+            balance: 1.25,
+            flushThreshold: 4.2,
+            progressPct: 29.76,
+            firstCreditHeight: 201,
+            lastCreditHeight: 205,
+            blocksSinceLastCredit: 0,
+            blocksUntilInactivityFlush: 2880,
+            eligibleForNextFlush: false
+          };
+        }
+        if (method === 'getadammininginfo') {
+          return {
+            blocks: 205,
+            next_height: 206,
+            model_d_active: true,
+            block_reward: 100,
+            validator_share_per_seat: 0.279,
+            blocks_per_day: 2880,
+            adaptive_pow: { active: true },
+            tracks: {
+              masternode: { seats: 0 },
+              coin_lock: { seats: 6 },
+              zerocoin_pow: { seats: 4 }
+            }
+          };
+        }
+        throw new Error(`Unexpected RPC ${method}`);
+      };
+
+      const indexer = new ChainIndexer({ db, rpc: protoRpc, mempool: mp });
+      const protocol = new ElectrumProtocolHandler({ config: defaultCfg, db, rpc: protoRpc, mempool: mp, indexer });
+      const client: ClientSessionState = {
+        id: 'v23-client',
+        subscribedHeaders: false,
+        lastTipKey: null,
+        subscribedScripthashes: new Map(),
+        sendJson: () => {}
+      };
+
+      const featuresRes = (await protocol.handleRawPayload(
+        client,
+        JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'server.features', params: [] })
+      )) as { result: { krista_protocol: number; krista_core_target: string; segwit: boolean; reward_ledger: boolean } };
+      assert.equal(featuresRes.result.krista_protocol, 71008);
+      assert.equal(featuresRes.result.krista_core_target, '2.3.0.0');
+      assert.equal(featuresRes.result.segwit, true);
+      assert.equal(featuresRes.result.reward_ledger, true);
+
+      // Invalid/wrong-network address must fail with -32602 WITHOUT calling kristatechd
+      const callsBeforeBad = rpcCalls.length;
+      const badAddrRes = (await protocol.handleRawPayload(
+        client,
+        JSON.stringify({
+          jsonrpc: '2.0',
+          id: 2,
+          method: 'krista.address.get_accrued_reward',
+          params: [pubkeyHashToAddress(hash160(utf8ToBytes('wrong-net')), 'mainnet')]
+        })
+      )) as { error: { code: number } };
+      assert.equal(badAddrRes.error.code, -32602);
+      assert.equal(rpcCalls.length, callsBeforeBad);
+
+      // Valid regtest address populates exact satoshi fields and caches
+      const validRegAddr = pubkeyHashToAddress(hash160(utf8ToBytes('reg-accrued')), 'regtest');
+      const accrued1 = (await protocol.handleRawPayload(
+        client,
+        JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'krista.address.get_accrued_reward', params: [validRegAddr] })
+      )) as { result: { balanceSatoshis: number; flushThresholdSatoshis: number } };
+      assert.equal(accrued1.result.balanceSatoshis, 125_000_000);
+      assert.equal(accrued1.result.flushThresholdSatoshis, 420_000_000);
+      const callsAfterAccrued1 = rpcCalls.length;
+      await protocol.handleRawPayload(
+        client,
+        JSON.stringify({ jsonrpc: '2.0', id: 4, method: 'krista.address.get_accrued_reward', params: [validRegAddr] })
+      );
+      assert.equal(rpcCalls.length, callsAfterAccrued1); // cache hit
+
+      const ledgerRes = (await protocol.handleRawPayload(
+        client,
+        JSON.stringify({ jsonrpc: '2.0', id: 5, method: 'krista.reward_ledger.info', params: [] })
+      )) as { result: { active: boolean; totalAccruedSatoshis: number; flushThresholdSatoshis: number } };
+      assert.equal(ledgerRes.result.active, true);
+      assert.equal(ledgerRes.result.totalAccruedSatoshis, 150_000_000);
+      assert.equal(ledgerRes.result.flushThresholdSatoshis, 420_000_000);
+
+      const miningRes = (await protocol.handleRawPayload(
+        client,
+        JSON.stringify({ jsonrpc: '2.0', id: 6, method: 'krista.mining.info', params: [] })
+      )) as { result: { tracks: { coin_lock: { seats: number }; zerocoin_pow: { seats: number } } } };
+      assert.equal(miningRes.result.tracks.coin_lock.seats, 6);
+      assert.equal(miningRes.result.tracks.zerocoin_pow.seats, 4);
+
+      // Tip notification invalidates caches
+      protocol.notifyTip({
+        height: 206,
+        hash: fakeTxid(9901),
+        headerHex: '00'.repeat(80),
+        merkleroot: fakeTxid(9902),
+        time: 1700000100
+      });
+      const callsBeforeRefresh = rpcCalls.length;
+      await protocol.handleRawPayload(
+        client,
+        JSON.stringify({ jsonrpc: '2.0', id: 7, method: 'krista.reward_ledger.info', params: [] })
+      );
+      assert.equal(rpcCalls.length, callsBeforeRefresh + 1);
     } finally {
       db.close();
     }

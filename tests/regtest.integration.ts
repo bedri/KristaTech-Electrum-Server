@@ -9,11 +9,14 @@ import {
   HDWallet,
   buildAndSignTransaction,
   buildCltvTimelockScript,
+  bytesToHex,
+  encodeWif,
   kristaToSatoshis,
+  scriptToScripthash,
   verifyMerkleProof,
   type Utxo
 } from '@kristatech/sdk';
-import { ElectrumServer, loadConfigFromEnv } from '../dist/index.js';
+import { ElectrumServer, decodeBech32WitnessAddress, loadConfigFromEnv } from '../dist/index.js';
 
 const KRISTATECHD_BIN =
   process.env.KRISTATECHD_BIN ?? '/home/bedri/Coin-Projects/KristaTech-KRISTA/src/kristatechd';
@@ -216,7 +219,7 @@ describe('KRISTA Electrum Server Live Regtest Integration (@kristatech/sdk <-> E
     }
     assert.ok(ready, 'Timed out waiting for kristatechd RPC');
 
-    // Mine 110 classic PoW blocks (< UPGRADE_ADAM=200 on regtest, maturity=10)
+    // Mine 110 classic PoW blocks (< UPGRADE_MODELD=200 on regtest, maturity=10)
     await rpc('generate', [110]);
 
     const config = loadConfigFromEnv({
@@ -460,7 +463,7 @@ describe('KRISTA Electrum Server Live Regtest Integration (@kristatech/sdk <-> E
     });
 
     try {
-      // 1) Taproot round-trip via ElectrumWsTransport
+      // 1) Native Witness Taproot (ktrt1p..., BIP-141/BIP-341) round-trip via Core signrawtransaction + Electrum broadcast
       const wallet = HDWallet.fromMnemonic(TEST_MNEMONIC, 'regtest');
       const tapSrc = wallet.deriveTaproot(0);
       const tapDest = wallet.deriveTaproot(1);
@@ -473,26 +476,122 @@ describe('KRISTA Electrum Server Live Regtest Integration (@kristatech/sdk <-> E
       assert.equal(tapUtxos.length, 1);
       assert.equal(tapUtxos[0]!.scriptType, 'witness_v1_taproot');
 
-      const curTip = await transport.getTip();
-      const tapTx = buildAndSignTransaction({
-        network: 'regtest',
-        utxos: tapUtxos.map((u) => ({
-          ...u,
-          privateKey: tapSrc.privateKey,
-          isTweakedKey: false
-        })),
-        destinations: [{ address: tapDest.address, satoshis: kristaToSatoshis('12.5') }],
-        changeAddress: tapSrc.address,
-        currentHeight: curTip.height
-      });
-      await transport.broadcastTransaction(tapTx.hex);
+      const tapUnsigned = await rpc<string>('createrawtransaction', [
+        [{ txid: tapUtxos[0]!.txid, vout: tapUtxos[0]!.vout }],
+        { [tapDest.address]: 12.5, [tapSrc.address]: 17.4999 }
+      ]);
+      const tapSigned = await rpc<{ hex: string; complete: boolean }>('signrawtransaction', [
+        tapUnsigned,
+        [
+          {
+            txid: tapUtxos[0]!.txid,
+            vout: tapUtxos[0]!.vout,
+            scriptPubKey: bytesToHex(tapUtxos[0]!.scriptPubKey),
+            amount: 30
+          }
+        ],
+        [encodeWif(tapSrc.tweakedPrivateKey, 'regtest', true)]
+      ]);
+      assert.equal(tapSigned.complete, true);
+
+      const tapTxid = await transport.broadcastTransaction(tapSigned.hex);
       await rpc('generate', [1]);
       await electrum!.syncOnce();
 
       const tapDestBal = await transport.getBalance(tapDest.address);
       assert.equal(tapDestBal.confirmedSatoshis, kristaToSatoshis('12.5'));
+      const tapProof = await transport.getMerkleProof(tapTxid);
+      const tapHeader = await transport.call<{ merkleroot: string }>('krista.block.header_info', [
+        tapProof.blockHeight
+      ]);
+      assert.equal(verifyMerkleProof(tapProof, tapHeader.merkleroot), true);
 
-      // 2) Raw TCP Electrum 1.4 client + JSON-RPC batching
+      // 2) Native SegWit v0 P2WPKH (ktrt1q...) indexing, spend, and balance verification
+      const segwitAddr = await rpc<string>('getnewaddress', ['', 'bech32']);
+      const segwitDest = await rpc<string>('getnewaddress', ['', 'bech32']);
+      assert.ok(segwitAddr.startsWith('ktrt1q'));
+      const decodedSwSrc = decodeBech32WitnessAddress(segwitAddr, 'ktrt');
+      const decodedSwDest = decodeBech32WitnessAddress(segwitDest, 'ktrt');
+      assert.ok(decodedSwSrc && decodedSwDest);
+      assert.equal(decodedSwSrc.type, 'witness_v0_keyhash');
+      const swSrcSh = scriptToScripthash(decodedSwSrc.scriptPubKey);
+      const swDestSh = scriptToScripthash(decodedSwDest.scriptPubKey);
+
+      const swFundTxid = await rpc<string>('sendtoaddress', [segwitAddr, 15]);
+      await rpc('generate', [1]);
+      await electrum!.syncOnce();
+
+      const swUtxos = await transport.call<
+        Array<{ tx_hash: string; tx_pos: number; value: number | string; script_type: string }>
+      >('blockchain.scripthash.listunspent', [swSrcSh]);
+      assert.equal(swUtxos.length, 1);
+      assert.equal(swUtxos[0]!.tx_hash, swFundTxid);
+      assert.equal(swUtxos[0]!.script_type, 'witness_v0_keyhash');
+      assert.equal(BigInt(swUtxos[0]!.value), kristaToSatoshis('15'));
+
+      const swUnsigned = await rpc<string>('createrawtransaction', [
+        [{ txid: swUtxos[0]!.tx_hash, vout: swUtxos[0]!.tx_pos }],
+        { [segwitDest]: 10, [segwitAddr]: 4.9999 }
+      ]);
+      const swSigned = await rpc<{ hex: string; complete: boolean }>('signrawtransaction', [
+        swUnsigned
+      ]);
+      assert.equal(swSigned.complete, true);
+      await transport.broadcastTransaction(swSigned.hex);
+      await rpc('generate', [1]);
+      await electrum!.syncOnce();
+
+      const swDestBal = await transport.call<{ confirmed: number | string; unconfirmed: number | string }>(
+        'blockchain.scripthash.get_balance',
+        [swDestSh]
+      );
+      assert.equal(BigInt(swDestBal.confirmed), kristaToSatoshis('10'));
+      assert.equal(BigInt(swDestBal.unconfirmed), 0n);
+
+      // 3) KRISTA v2.3.0.0 extensions (server.features, KTIP-0015 reward ledger, KTIP-0016 mining info)
+      const features = await transport.call<{
+        krista_protocol: number;
+        krista_core_target: string;
+        segwit: boolean;
+        reward_ledger: boolean;
+      }>('server.features');
+      assert.equal(features.krista_protocol, 71008);
+      assert.equal(features.krista_core_target, '2.3.0.0');
+      assert.equal(features.segwit, true);
+      assert.equal(features.reward_ledger, true);
+
+      const ledgerInfo = await transport.call<{
+        active: boolean;
+        activationHeight: number;
+        flushThresholdSatoshis: number;
+      }>('krista.reward_ledger.info');
+      assert.equal(ledgerInfo.active, true);
+      assert.equal(ledgerInfo.activationHeight, 1);
+      assert.ok(ledgerInfo.flushThresholdSatoshis > 0);
+
+      const accruedInfo = await transport.call<{
+        address: string;
+        hasEntry: boolean;
+        balanceSatoshis: number;
+      }>('krista.address.get_accrued_reward', [segwitAddr]);
+      assert.equal(accruedInfo.address, segwitAddr);
+      assert.equal(typeof accruedInfo.hasEntry, 'boolean');
+      assert.equal(typeof accruedInfo.balanceSatoshis, 'number');
+
+      await assert.rejects(
+        () => transport.call('krista.address.get_accrued_reward', ['invalid-addr']),
+        /Invalid KRISTA address/
+      );
+
+      const miningInfo = await transport.call<{
+        blocks: number;
+        tracks: { coin_lock: { seats: number }; zerocoin_pow: { seats: number } };
+      }>('krista.mining.info');
+      assert.ok(miningInfo.blocks >= 115);
+      assert.equal(miningInfo.tracks.coin_lock.seats, 6);
+      assert.equal(miningInfo.tracks.zerocoin_pow.seats, 4);
+
+      // 4) Raw TCP Electrum 1.4 client + JSON-RPC batching
       const tcpResponses = (await sendTcpLines('127.0.0.1', tcpPort, [
         JSON.stringify([
           { jsonrpc: '2.0', id: 1, method: 'server.version', params: ['raw-tcp', '1.4'] },

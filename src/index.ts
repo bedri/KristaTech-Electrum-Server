@@ -1,3 +1,4 @@
+export * from './addressValidate.js';
 export * from './config.js';
 export * from './rpc.js';
 export * from './merkle.js';

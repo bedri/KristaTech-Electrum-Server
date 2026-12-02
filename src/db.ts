@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync, type StatementSync } from 'node:sqlite';
-import type { ScriptType } from '@kristatech/sdk';
+import type { ElectrumScriptType } from './txAnalyze.js';
 
 export interface BlockRow {
   height: number;
@@ -33,7 +33,7 @@ export interface OutputRow {
   scripthash: string;
   owner_scripthash: string | null;
   script_hex: string;
-  script_type: ScriptType;
+  script_type: ElectrumScriptType;
   lock_height: number | null;
   is_coinbase: number;
   is_coinstake: number;
@@ -54,7 +54,7 @@ export interface CommitOutputRecord {
   scripthash: string;
   ownerScripthash: string | null;
   scriptHex: string;
-  scriptType: ScriptType;
+  scriptType: ElectrumScriptType;
   lockHeight: number | null;
 }
 
@@ -110,7 +110,7 @@ function mapOutputRow(raw: Record<string, unknown>): OutputRow {
     scripthash: String(raw.scripthash),
     owner_scripthash: raw.owner_scripthash !== null ? String(raw.owner_scripthash) : null,
     script_hex: String(raw.script_hex),
-    script_type: String(raw.script_type) as ScriptType,
+    script_type: String(raw.script_type) as ElectrumScriptType,
     lock_height: raw.lock_height !== null ? asInt(raw.lock_height) : null,
     is_coinbase: asInt(raw.is_coinbase),
     is_coinstake: asInt(raw.is_coinstake),
