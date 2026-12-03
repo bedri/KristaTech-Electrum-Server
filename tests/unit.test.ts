@@ -27,11 +27,13 @@ import {
 } from '@kristatech/sdk';
 import {
   ChainIndexer,
+  EXPECTED_MAINNET_GENESIS_HASH,
   ElectrumDb,
   ElectrumProtocolHandler,
   ElectrumServer,
   KristaRpcClient,
   KristaRpcError,
+  MIN_MAINNET_PROTOCOL_VERSION,
   MempoolTracker,
   analyzeTxOutput,
   buildMerkleBranch,
@@ -1709,6 +1711,136 @@ describe('Electrum Server Unit Tests', () => {
       assert.equal(rpcCalls.length, callsBeforeRefresh + 1);
     } finally {
       db.close();
+    }
+  });
+
+  it('pins Mainnet genesis hash and minimum daemon protocolversion 71009', async () => {
+    // 1) Rejects mismatched Mainnet genesis hash
+    const dbBadGenesis = new ElectrumDb(':memory:');
+    try {
+      const rpc = new KristaRpcClient({ url: 'http://127.0.0.1:1/', user: 'u', pass: 'p' });
+      rpc.call = async (method: string, params: unknown[] = []) => {
+        if (method === 'getblockcount') return 0;
+        if (method === 'getblockhash' && params[0] === 0) return fakeTxid(777);
+        throw new Error(`Unexpected RPC ${method}`);
+      };
+      const indexer = new ChainIndexer({ db: dbBadGenesis, rpc, mempool: new MempoolTracker(), networkId: 'mainnet' });
+      await assert.rejects(() => indexer.syncOnce(), /Mainnet genesis hash mismatch/i);
+    } finally {
+      dbBadGenesis.close();
+    }
+
+    // 2) Rejects outdated daemon protocolversion (< 71009)
+    const dbOldProto = new ElectrumDb(':memory:');
+    try {
+      const rpc = new KristaRpcClient({ url: 'http://127.0.0.1:1/', user: 'u', pass: 'p' });
+      rpc.call = async (method: string, params: unknown[] = []) => {
+        if (method === 'getblockcount') return 0;
+        if (method === 'getblockhash' && params[0] === 0) return EXPECTED_MAINNET_GENESIS_HASH;
+        if (method === 'getnetworkinfo') return { protocolversion: MIN_MAINNET_PROTOCOL_VERSION - 1 };
+        throw new Error(`Unexpected RPC ${method}`);
+      };
+      const indexer = new ChainIndexer({ db: dbOldProto, rpc, mempool: new MempoolTracker(), networkId: 'mainnet' });
+      await assert.rejects(() => indexer.syncOnce(), /Unsupported daemon protocolversion/i);
+    } finally {
+      dbOldProto.close();
+    }
+
+    // 3) Accepts expected Mainnet genesis + protocolversion >= 71009 and indexes genesis block
+    const dbOk = new ElectrumDb(':memory:');
+    try {
+      const genTx = '353f48a54a3bc01a9a9136366a1c83c06daaef2ab5382bd4861417fac6e08d0e';
+      const rpc = new KristaRpcClient({ url: 'http://127.0.0.1:1/', user: 'u', pass: 'p' });
+      rpc.call = async (method: string, params: unknown[] = []) => {
+        if (method === 'getblockcount') return 0;
+        if (method === 'getblockhash' && params[0] === 0) return EXPECTED_MAINNET_GENESIS_HASH;
+        if (method === 'getnetworkinfo') return { protocolversion: MIN_MAINNET_PROTOCOL_VERSION };
+        if (method === 'getrawmempool') return [];
+        throw new Error(`Unexpected RPC ${method}`);
+      };
+      rpc.batch = async (items) => {
+        const m = items[0]?.method;
+        if (m === 'getblockhash') return [EXPECTED_MAINNET_GENESIS_HASH] as any;
+        if (m === 'getblock') {
+          return [
+            {
+              hash: EXPECTED_MAINNET_GENESIS_HASH,
+              height: 0,
+              version: 1,
+              merkleroot: genTx,
+              time: 1795950515,
+              tx: [genTx]
+            }
+          ] as any;
+        }
+        if (m === 'getblockheader') return ['00'.repeat(80)] as any;
+        throw new Error(`Unexpected batch ${m}`);
+      };
+      const indexer = new ChainIndexer({ db: dbOk, rpc, mempool: new MempoolTracker(), networkId: 'mainnet' });
+      const res = await indexer.syncOnce();
+      assert.equal(res.indexedHeight, 0);
+      assert.equal(dbOk.getBlockByHeight(0)?.hash, EXPECTED_MAINNET_GENESIS_HASH);
+    } finally {
+      dbOk.close();
+    }
+  });
+
+  it('rejects untrusted WebSocket origins when ELECTRUM_TRUST_PROXY=true and no allowlist is set', async () => {
+    const config = loadConfigFromEnv({
+      KRISTA_NETWORK: 'regtest',
+      ELECTRUM_DB_PATH: ':memory:',
+      ELECTRUM_TCP_PORT: '0',
+      ELECTRUM_WS_HOST: '127.0.0.1',
+      ELECTRUM_WS_PORT: '0',
+      ELECTRUM_TRUST_PROXY: 'true',
+      ELECTRUM_POLL_MS: '60000'
+    });
+    const server = new ElectrumServer(config);
+    const addrs = await server.start({ initialSync: false, startPoll: false });
+    try {
+      const evilStatus = await new Promise<number>((resolve, reject) => {
+        const ws = new WebSocket(`ws://127.0.0.1:${addrs.wsPort}`, {
+          headers: { Origin: 'https://evil.example' }
+        });
+        ws.on('unexpected-response', (_req, res) => resolve(res.statusCode ?? 0));
+        ws.on('open', () => {
+          ws.close();
+          reject(new Error('Expected external Origin WebSocket to be rejected under trustProxy=true'));
+        });
+        ws.on('error', () => {});
+      });
+      assert.equal(evilStatus, 403);
+
+      const spoofedPrefixStatus = await new Promise<number>((resolve, reject) => {
+        const ws = new WebSocket(`ws://127.0.0.1:${addrs.wsPort}`, {
+          headers: { Origin: 'https://kristalteknoloji.com.attacker.example' }
+        });
+        ws.on('unexpected-response', (_req, res) => resolve(res.statusCode ?? 0));
+        ws.on('open', () => {
+          ws.close();
+          reject(new Error('Expected spoofed suffix Origin to be rejected'));
+        });
+        ws.on('error', () => {});
+      });
+      assert.equal(spoofedPrefixStatus, 403);
+
+      const okPong = await new Promise<unknown>((resolve, reject) => {
+        const ws = new WebSocket(`ws://127.0.0.1:${addrs.wsPort}`, {
+          headers: { Origin: 'https://wallet.kristalteknoloji.com' }
+        });
+        ws.on('error', reject);
+        ws.on('open', () => {
+          ws.send(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'server.ping', params: [] }));
+        });
+        ws.on('message', (data) => {
+          const parsed = JSON.parse(data.toString());
+          ws.close();
+          resolve(parsed);
+        });
+      });
+      assert.deepEqual(okPong, { jsonrpc: '2.0', id: 1, result: null });
+    } finally {
+      await server.close();
     }
   });
 });

@@ -148,27 +148,34 @@ export class ElectrumServer {
       );
     }
 
-    if (isLoopbackHost(this.config.wsHost) && !this.config.trustProxy) {
-      try {
-        const parsed = new URL(origin);
-        if (
-          parsed.protocol === 'tauri:' ||
-          parsed.protocol === 'capacitor:' ||
-          parsed.protocol === 'chrome-extension:' ||
-          parsed.protocol === 'moz-extension:'
-        ) {
-          return true;
-        }
-        if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
-          return isLoopbackHost(parsed.hostname);
-        }
-        return false;
-      } catch {
-        return false;
-      }
+    let parsed: URL;
+    try {
+      parsed = new URL(origin);
+    } catch {
+      return false;
     }
 
-    return true;
+    if (
+      parsed.protocol === 'tauri:' ||
+      parsed.protocol === 'capacitor:' ||
+      parsed.protocol === 'chrome-extension:' ||
+      parsed.protocol === 'moz-extension:'
+    ) {
+      return true;
+    }
+
+    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+      if (isLoopbackHost(this.config.wsHost) && !this.config.trustProxy) {
+        return isLoopbackHost(parsed.hostname);
+      }
+      const hostname = parsed.hostname.toLowerCase();
+      return (
+        parsed.protocol === 'https:' &&
+        (hostname === 'kristalteknoloji.com' || hostname.endsWith('.kristalteknoloji.com'))
+      );
+    }
+
+    return false;
   }
 
   private createSession(ip: string, sendFn: (payload: unknown) => void): ClientSessionState {

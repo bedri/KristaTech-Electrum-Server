@@ -34,6 +34,10 @@ export interface SyncResult {
   dirtyScripthashes: Set<string>;
 }
 
+export const EXPECTED_MAINNET_GENESIS_HASH =
+  '00000d7b4d97465272fa0873f3dd993ff58078430b1a2e944474c5c18565b86a';
+export const MIN_MAINNET_PROTOCOL_VERSION = 71009;
+
 export interface IndexerListeners {
   onTipChanged?: (tip: TipNotificationPayload) => void;
   onScripthashesDirty?: (dirty: Set<string>) => void;
@@ -156,6 +160,23 @@ export class ChainIndexer {
       throw new Error('Invalid genesis block hash returned by daemon');
     }
     const normalizedGenesis = genesisHash.toLowerCase();
+    if (this.networkId === 'mainnet') {
+      if (normalizedGenesis !== EXPECTED_MAINNET_GENESIS_HASH) {
+        throw new Error(
+          `Mainnet genesis hash mismatch: expected '${EXPECTED_MAINNET_GENESIS_HASH}', daemon has '${normalizedGenesis}'`
+        );
+      }
+      const netInfo = await this.rpc.call<{ protocolversion?: number }>('getnetworkinfo');
+      if (
+        typeof netInfo?.protocolversion !== 'number' ||
+        !Number.isFinite(netInfo.protocolversion) ||
+        netInfo.protocolversion < MIN_MAINNET_PROTOCOL_VERSION
+      ) {
+        throw new Error(
+          `Unsupported daemon protocolversion '${String(netInfo?.protocolversion ?? 'unknown')}'; expected >= ${MIN_MAINNET_PROTOCOL_VERSION}`
+        );
+      }
+    }
     if (this.networkId) {
       this.db.assertNetworkAndGenesis(this.networkId, normalizedGenesis);
     } else {
