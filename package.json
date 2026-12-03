@@ -14,15 +14,22 @@
       "import": "./dist/index.js"
     }
   },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE",
+    "SECURITY.md"
+  ],
   "scripts": {
     "build": "tsc -p tsconfig.json",
+    "prepare": "npm run build",
     "typecheck": "tsc --noEmit",
     "start": "node ./dist/cli.js",
     "test": "npm run build && node --experimental-strip-types --test tests/unit.test.ts",
     "test:regtest": "npm run build && node --experimental-strip-types --test tests/regtest.integration.ts"
   },
   "dependencies": {
-    "@kristatech/sdk": "file:../KristaTech-Wallet-SDK",
+    "@kristatech/sdk": "https://github.com/bedri/KristaTech-Wallet-SDK/releases/download/v0.1.0/kristatech-sdk-0.1.0.tgz",
     "ws": "^8.18.0"
   },
   "devDependencies": {
