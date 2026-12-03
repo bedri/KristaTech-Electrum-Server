@@ -1,18 +1,18 @@
 # KristaTech Electrum & SPV Server (`@kristatech/electrum-server`)
 
-Dedicated Electrum 1.4 JSON-RPC 2.0 (TCP, optional TLS, WebSocket `wss://` + `/health`) indexer and SPV server aligned with **KristaTech Core v2.3.0.0 (Protocol 71008)**.
+Dedicated Electrum 1.4 JSON-RPC 2.0 (TCP, optional TLS, WebSocket `wss://` + `/health`) indexer and SPV server aligned with **KristaTech Core v2.3.1.0 (Protocol 71009)**.
 
 ## Features
 
 - **SQLite WAL Chain Indexer (`node:sqlite`)**: Sequential sync from genesis (`height = 0` safe without `getrawtransaction` lookup), batch RPC fetching chunked safely within Core S3's `MAX_RPC_BATCH_SIZE = 1000`, intra-block UTXO spend tracking, `readBigInts` precision for full 210M KRISTA supply, network/genesis database lock, and atomic reorg rollback (`rollbackBlock`) protected against transient RPC failures.
 - **Full SegWit, Taproot, MESCAL & KRISTA Lock Indexing**: Classifies Native SegWit v0 (`witness_v0_keyhash` `kt1q...`, `witness_v0_scripthash`), Native Witness Taproot v1 (`witness_v1_taproot` `kt1p...`), `witness_unknown`, `pubkey`, `multisig`, `mescalcontract`, and dual-indexes KRISTA lock scripts (`cltv_timelock`, V4 BLS-pinned & legacy `adam_coinlock`, `adam_powlock`) under their owner P2PKH scripthash.
 - **Live Mempool (`vsize`/`weight`) & Push Subscriptions**: Real-time `blockchain.headers.subscribe` and `blockchain.scripthash.subscribe` notifications over TCP, TLS, and WebSocket (`ElectrumWsTransport` compatible) using reverse scripthash subscription indexing and BIP141 `vsize`/`weight` fee histograms.
-- **Full SPV Proof Support & v2.3 KRISTA Extensions**: `blockchain.transaction.get_merkle`, `blockchain.transaction.id_from_pos`, `blockchain.block.header`, `blockchain.block.headers`, plus KRISTA extensions `krista.block.header_info`, `krista.server.status`, `krista.reward_ledger.info` (KTIP-0015), `krista.address.get_accrued_reward` (KTIP-0015), and `krista.mining.info` (KTIP-0016 3-tier role separation & adaptive registration PoW).
+- **Full SPV Proof Support & v2.3.1 KRISTA Extensions**: `blockchain.transaction.get_merkle`, `blockchain.transaction.id_from_pos`, `blockchain.block.header`, `blockchain.block.headers`, plus KRISTA extensions `krista.block.header_info`, `krista.server.status`, `krista.reward_ledger.info` (KTIP-0015), `krista.address.get_accrued_reward` (KTIP-0015), and `krista.mining.info` (KTIP-0016 5+5 role separation [150 Free Entry cap], Model D 45/35/20 + `M < 25` LLMQ ramp-in).
 - **Production DoS & Connection Hardening**: Per-IP connection limits, per-client token-bucket cost rate limiting, bounded request queues with TCP backpressure, slow-reader write-buffer termination, WS ping/pong liveness checks, Origin enforcement on loopback, and fail-closed TLS/RPC configuration.
 
 ## Security & Least-Privilege RPC Setup
 
-- Always run the upstream `kristatechd` (Core v2.3.0.0 / Protocol 71008) node for Electrum with **`-disablewallet`** and authenticate RPC access using **`rpcauth`** in `kristatech.conf` or **`.cookie`** (`KRISTA_RPC_COOKIE`). Note that `kristatechd` does **not** support `rpcwhitelist` / `rpcwhitelistdefault`:
+- Always run the upstream `kristatechd` (Core v2.3.1.0 / Protocol 71009) node for Electrum with **`-disablewallet`** and authenticate RPC access using **`rpcauth`** in `kristatech.conf` or **`.cookie`** (`KRISTA_RPC_COOKIE`). Note that `kristatechd` does **not** support `rpcwhitelist` / `rpcwhitelistdefault`:
   ```ini
   # kristatech.conf (dedicated wallet-disabled RPC node for Electrum)
   disablewallet=1

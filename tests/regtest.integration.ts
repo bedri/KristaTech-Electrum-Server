@@ -548,15 +548,15 @@ describe('KRISTA Electrum Server Live Regtest Integration (@kristatech/sdk <-> E
       assert.equal(BigInt(swDestBal.confirmed), kristaToSatoshis('10'));
       assert.equal(BigInt(swDestBal.unconfirmed), 0n);
 
-      // 3) KRISTA v2.3.0.0 extensions (server.features, KTIP-0015 reward ledger, KTIP-0016 mining info)
+      // 3) KRISTA v2.3.1.0 extensions (server.features, KTIP-0015 reward ledger, KTIP-0016 mining info)
       const features = await transport.call<{
         krista_protocol: number;
         krista_core_target: string;
         segwit: boolean;
         reward_ledger: boolean;
       }>('server.features');
-      assert.equal(features.krista_protocol, 71008);
-      assert.equal(features.krista_core_target, '2.3.0.0');
+      assert.equal(features.krista_protocol, 71009);
+      assert.equal(features.krista_core_target, '2.3.1.0');
       assert.equal(features.segwit, true);
       assert.equal(features.reward_ledger, true);
 
@@ -588,8 +588,8 @@ describe('KRISTA Electrum Server Live Regtest Integration (@kristatech/sdk <-> E
         tracks: { coin_lock: { seats: number }; zerocoin_pow: { seats: number } };
       }>('krista.mining.info');
       assert.ok(miningInfo.blocks >= 115);
-      assert.equal(miningInfo.tracks.coin_lock.seats, 6);
-      assert.equal(miningInfo.tracks.zerocoin_pow.seats, 4);
+      assert.equal(miningInfo.tracks.coin_lock.seats, 5);
+      assert.equal(miningInfo.tracks.zerocoin_pow.seats, 5);
 
       // 4) Raw TCP Electrum 1.4 client + JSON-RPC batching
       const tcpResponses = (await sendTcpLines('127.0.0.1', tcpPort, [

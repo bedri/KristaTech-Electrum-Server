@@ -1307,7 +1307,7 @@ describe('Electrum Server Unit Tests', () => {
     }
   });
 
-  it('Core v2.3.0.0: classifies Native SegWit v0, Taproot v1, witness_unknown, pubkey, multisig, and MESCAL outputs and stores them in DB', () => {
+  it('Core v2.3.1.0: classifies Native SegWit v0, Taproot v1, witness_unknown, pubkey, multisig, and MESCAL outputs and stores them in DB', () => {
     const p2wpkh = concatBytes(new Uint8Array([0x00, 0x14]), new Uint8Array(20).fill(0x11));
     const p2wsh = concatBytes(new Uint8Array([0x00, 0x20]), new Uint8Array(32).fill(0x22));
     const p2tr = concatBytes(new Uint8Array([0x51, 0x20]), new Uint8Array(32).fill(0x33));
@@ -1411,7 +1411,7 @@ describe('Electrum Server Unit Tests', () => {
     }
   });
 
-  it('Core v2.3.0.0: validates Bech32 (P2WPKH/P2WSH), Bech32m (Taproot/witness_unknown), and Base58Check addresses strictly per network', () => {
+  it('Core v2.3.1.0: validates Bech32 (P2WPKH/P2WSH), Bech32m (Taproot/witness_unknown), and Base58Check addresses strictly per network', () => {
     const CHARSET = 'qpzry9x8gf2tvdw0s3jn54khce6mua7l';
     const GEN = [0x3b6a57b2, 0x26508e6d, 0x1ea119fa, 0x3d4233dd, 0x2a1462b3] as const;
     const polymod = (vals: number[]): number => {
@@ -1501,7 +1501,7 @@ describe('Electrum Server Unit Tests', () => {
     assert.equal(isValidKristaAddress(badLenV0, mainnet), false);
   });
 
-  it('Core v2.3.0.0: chunks batchSettled requests to <= maxBatchSize, uses vsize/weight in MempoolTracker, and serves v2.3 RPC extensions', async () => {
+  it('Core v2.3.1.0: chunks batchSettled requests to <= maxBatchSize, uses vsize/weight in MempoolTracker, and serves v2.3.1 RPC extensions', async () => {
     // 1) RPC batch chunking <= maxBatchSize (Core S3 MAX_RPC_BATCH_SIZE=1000)
     const origFetch = globalThis.fetch;
     const seenBatchSizes: number[] = [];
@@ -1574,7 +1574,7 @@ describe('Electrum Server Unit Tests', () => {
         /exceeds maximum/i
       );
 
-      // 4) KRISTA v2.3.0.0 protocol extensions & caching
+      // 4) KRISTA v2.3.1.0 protocol extensions & caching
       const protoRpc = new KristaRpcClient({ url: 'http://127.0.0.1:1/', user: 'u', pass: 'p' });
       const rpcCalls: string[] = [];
       protoRpc.call = async (method: string, params: unknown[] = []) => {
@@ -1622,8 +1622,8 @@ describe('Electrum Server Unit Tests', () => {
             adaptive_pow: { active: true },
             tracks: {
               masternode: { seats: 0 },
-              coin_lock: { seats: 6 },
-              zerocoin_pow: { seats: 4 }
+              coin_lock: { seats: 5 },
+              zerocoin_pow: { seats: 5 }
             }
           };
         }
@@ -1644,8 +1644,8 @@ describe('Electrum Server Unit Tests', () => {
         client,
         JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'server.features', params: [] })
       )) as { result: { krista_protocol: number; krista_core_target: string; segwit: boolean; reward_ledger: boolean } };
-      assert.equal(featuresRes.result.krista_protocol, 71008);
-      assert.equal(featuresRes.result.krista_core_target, '2.3.0.0');
+      assert.equal(featuresRes.result.krista_protocol, 71009);
+      assert.equal(featuresRes.result.krista_core_target, '2.3.1.0');
       assert.equal(featuresRes.result.segwit, true);
       assert.equal(featuresRes.result.reward_ledger, true);
 
@@ -1690,8 +1690,8 @@ describe('Electrum Server Unit Tests', () => {
         client,
         JSON.stringify({ jsonrpc: '2.0', id: 6, method: 'krista.mining.info', params: [] })
       )) as { result: { tracks: { coin_lock: { seats: number }; zerocoin_pow: { seats: number } } } };
-      assert.equal(miningRes.result.tracks.coin_lock.seats, 6);
-      assert.equal(miningRes.result.tracks.zerocoin_pow.seats, 4);
+      assert.equal(miningRes.result.tracks.coin_lock.seats, 5);
+      assert.equal(miningRes.result.tracks.zerocoin_pow.seats, 5);
 
       // Tip notification invalidates caches
       protocol.notifyTip({

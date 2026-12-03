@@ -45,8 +45,8 @@ const MAX_ACCRUED_REWARD_CACHE_ENTRIES = 1024;
 const MINING_INFO_TTL_MS = 15_000;
 const SERVER_VERSION = 'kristatech-electrum-server 0.1.0';
 const PROTOCOL_VERSION = '1.4';
-const CORE_PROTOCOL_VERSION = 71008;
-const CORE_TARGET_VERSION = '2.3.0.0';
+const CORE_PROTOCOL_VERSION = 71009;
+const CORE_TARGET_VERSION = '2.3.1.0';
 
 function bigintToJsonAmount(v: bigint): number | string {
   if (v >= -MAX_SAFE_BIGINT && v <= MAX_SAFE_BIGINT) {

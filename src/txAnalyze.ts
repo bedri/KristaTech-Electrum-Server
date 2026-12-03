@@ -77,7 +77,7 @@ export function analyzeTxOutput(out: RpcTxVout): AnalyzedTxOutput {
   let ownerScripthash: string | null = null;
   let lockHeight: number | null = null;
 
-  // Native SegWit (BIP141/BIP350) & Pay-to-Pubkey outputs (Core v2.1+ / v2.3.0.0)
+  // Native SegWit (BIP141/BIP350) & Pay-to-Pubkey outputs (Core v2.1+ / v2.3.1.0)
   if (scriptBytes.length === 22 && scriptBytes[0] === 0x00 && scriptBytes[1] === 0x14) {
     scriptType = 'witness_v0_keyhash';
   } else if (scriptBytes.length === 34 && scriptBytes[0] === 0x00 && scriptBytes[1] === 0x20) {
