@@ -2,7 +2,7 @@
 
 ## Supported Versions
 
-Only the latest build from the `main` branch targeting KristaTech Core `v2.3.1.0` (`PROTOCOL_VERSION = 71009`) receives security updates.
+Only the latest build from the `main` branch targeting KristaTech Core `v2.6.0.0` (`PROTOCOL_VERSION = 71012`) receives security updates.
 
 ## Reporting a Vulnerability
 

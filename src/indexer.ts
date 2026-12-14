@@ -36,7 +36,7 @@ export interface SyncResult {
 
 export const EXPECTED_MAINNET_GENESIS_HASH =
   '00000d7b4d97465272fa0873f3dd993ff58078430b1a2e944474c5c18565b86a';
-export const MIN_MAINNET_PROTOCOL_VERSION = 71009;
+export const MIN_MAINNET_PROTOCOL_VERSION = 71012;
 
 export interface IndexerListeners {
   onTipChanged?: (tip: TipNotificationPayload) => void;
